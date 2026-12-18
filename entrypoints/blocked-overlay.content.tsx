@@ -5,6 +5,7 @@ import { BlockedOverlay } from '@/components/common/BlockedOverlay';
 import { isDomainBlocked } from '@/lib/blocking/is-domain-blocked';
 import { parseStoreSnapshot, STORE_STORAGE_KEY, type StoreSnapshot } from '@/lib/blocking/store-snapshot';
 import { normalizeEntry } from '@/lib/blocking/normalize-entry';
+import { createHostWatcher, type HostWatcher } from '@/lib/browser/host-watcher';
 import { sendMessage } from '@/lib/messaging/bus';
 import { createLogger, type Logger } from '@/utils/logger';
 
@@ -16,6 +17,10 @@ import { createLogger, type Logger } from '@/utils/logger';
 const HOST_ID = 'buildit-blocked-overlay';
 
 const defaultLogger = createLogger('content:blocked-overlay');
+
+// The page shares the DOM but cannot reach this script's variables, so an id
+// can be forged and membership of this set cannot (PR10.T3).
+const ownHosts = new WeakSet<HTMLElement>();
 
 /** Read-only view of the persisted store, kept up to date while the page lives. */
 export interface StoreReader {
@@ -99,6 +104,12 @@ export interface BlockedOverlayDependencies {
   readonly goBack?: () => void;
   /** Diagnostics sink (M4.T3e); defaults to scope `content:blocked-overlay`. */
   readonly logger?: Logger;
+  /**
+   * Whether a click comes from the user (M6.T4). Defaults to `event.isTrusted`,
+   * which is `false` for anything the page's own scripts fire. Injectable
+   * because the synthetic events of component tests are untrusted too.
+   */
+  readonly isTrustedEvent?: (event: Event) => boolean;
 }
 
 /**
@@ -110,7 +121,8 @@ export interface BlockedOverlayDependencies {
  * navigation never produces a document to overlay.
  *
  * Returns a teardown function. Running the script twice on the same page yields
- * exactly one overlay (idempotence), because the host is found by `HOST_ID`.
+ * exactly one overlay (idempotence), because the host is found among the
+ * elements this module created (`ownHosts`), not by `HOST_ID` alone.
  */
 export function startBlockedOverlay(
   ctx: ContentScriptContext,
@@ -131,6 +143,8 @@ export function startBlockedOverlay(
       // a rejection. Surface it as a rejection so the caller's boundary logs it.
       if (!result.ok) throw result.error;
     });
+  const isTrustedEvent =
+    dependencies.isTrustedEvent ?? ((event: Event): boolean => event.isTrusted);
   const goBack =
     dependencies.goBack ??
     ((): void => {
@@ -146,12 +160,45 @@ export function startBlockedOverlay(
   let proceeded = false;
 
   const host = (): HTMLElement | undefined =>
-    document.getElementById(HOST_ID) ?? undefined;
+    [...document.querySelectorAll<HTMLElement>(`#${HOST_ID}`)].find((candidate) =>
+      ownHosts.has(candidate),
+    );
+
+  // Watches the page while the overlay is up (M6.T4): a page that removes the
+  // host, or replaces `document.body`, would otherwise hide the overlay until
+  // the next storage change. Only alive while mounted, so a page that is not
+  // blocked pays nothing for it.
+  let hostWatcher: HostWatcher | undefined;
 
   const unmount = (): void => {
-    root?.unmount();
+    hostWatcher?.disconnect();
+    hostWatcher = undefined;
+    try {
+      root?.unmount();
+    } catch (error: unknown) {
+      // The page emptied the shadow root, so React's nodes are already gone.
+      // Keep going: the host must still be removed for the remount to happen.
+      logger.error('overlay root could not be unmounted cleanly', error);
+    }
     root = undefined;
     host()?.remove();
+  };
+
+  const watchHost = (shadow: ShadowRoot): void => {
+    hostWatcher = createHostWatcher({
+      // The open shadow root is watched too: the page can empty it without
+      // touching the host. React's own renders keep `.blocked-overlay`, so they
+      // do not count as a loss.
+      targets: [document.documentElement, shadow],
+      isLost: () =>
+        ctx.isValid && (host() === undefined || shadow.querySelector('.blocked-overlay') === null),
+      // The page took the overlay away: drop the orphaned React root and let
+      // `evaluate` decide again (running, blocked, not yet answered).
+      onLost: () => {
+        unmount();
+        evaluate();
+      },
+    });
   };
 
   // The background may be absent, restarting, or rejecting the message. The
@@ -178,7 +225,9 @@ export function startBlockedOverlay(
     // the e2e tests can still reach them through `host.shadowRoot`.
     const shadow = element.attachShadow({ mode: 'open' });
     root = createRoot(shadow);
+    ownHosts.add(element);
     document.body.append(element);
+    watchHost(shadow);
 
     render();
     function render(): void {
@@ -186,12 +235,14 @@ export function startBlockedOverlay(
         <BlockedOverlay
           domain={domain}
           dismissed={dismissed}
-          onProceed={() => {
+          onProceed={(event) => {
+            if (!isTrustedEvent(event.nativeEvent)) return;
             proceeded = true;
             unmount();
             reportAttempt(domain, 'proceed');
           }}
-          onGoBack={() => {
+          onGoBack={(event) => {
+            if (!isTrustedEvent(event.nativeEvent)) return;
             // Reported even though no malus follows: the background learns the
             // user backed off, and the payload is what M2.T10 keys on.
             reportAttempt(domain, 'go-back');
